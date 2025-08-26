@@ -1,0 +1,249 @@
+<!-- save as live-object-counter.html and open in browser -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Live Object Counter (Camera + TFJS)</title>
+<style>
+  :root{--bg:#0f1724;--panel:#0b1220;--accent:#22c55e;--muted:#94a3b8}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,Segoe UI,Roboto,Arial; margin:0; min-height:100vh; background:linear-gradient(180deg,#071126 0%, #071633 100%); color:#e6eef8; display:flex; align-items:center; justify-content:center; padding:18px}
+  .app{width:980px; max-width:98vw; background:linear-gradient(180deg,#071833 0%, #05203b 100%); border-radius:12px; box-shadow:0 10px 30px rgba(2,6,23,0.6); padding:14px; }
+  header{display:flex;align-items:center;justify-content:space-between; gap:12px}
+  h1{font-size:18px;margin:0}
+  .controls{display:flex;gap:8px;align-items:center}
+  button, select{background:#0b2130;border:1px solid rgba(255,255,255,0.06); color:#e6eef8;padding:8px 10px;border-radius:8px}
+  button:active{transform:translateY(1px)}
+  .stage{display:flex;gap:12px;margin-top:12px;flex-wrap:wrap}
+  .video-wrap{position:relative;flex:1;min-width:320px;max-width:680px;background:#000;border-radius:8px;overflow:hidden}
+  video{width:100%;height:100%;display:block;object-fit:cover}
+  canvas{position:absolute;left:0;top:0;pointer-events:none}
+  .sidebar{width:260px;min-width:200px;padding:10px;background:rgba(255,255,255,0.02);border-radius:8px}
+  .stat{display:flex;align-items:center;justify-content:space-between;padding:10px 8px;border-radius:8px;background:rgba(255,255,255,0.01);margin-bottom:8px}
+  .muted{color:var(--muted);font-size:13px}
+  .list{max-height:360px; overflow:auto; margin-top:8px}
+  .item{padding:8px;border-radius:8px;background:rgba(0,0,0,0.2);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
+  footer{margin-top:10px;color:var(--muted);font-size:13px}
+  .badge{background:var(--accent);color:#051116;padding:6px 10px;border-radius:999px;font-weight:700}
+</style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Live Object Counter — Camera + TFJS (COCO-SSD)</h1>
+      <div class="controls">
+        <select id="cameraSelect"><option value="user">Front/Default</option><option value="environment">Back Camera</option></select>
+        <button id="startBtn">Start Camera</button>
+        <button id="stopBtn" disabled>Stop</button>
+        <button id="snapBtn">Snapshot</button>
+      </div>
+    </header>
+
+    <div class="stage">
+      <div class="video-wrap" id="videoWrap" style="height:480px">
+        <video id="video" autoplay playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+
+      <aside class="sidebar">
+        <div class="stat"><div><strong>Total objects</strong><div class="muted">detected in frame</div></div><div><span id="totalCount" class="badge">0</span></div></div>
+
+        <div class="stat"><div><strong>FPS</strong><div class="muted">processing speed</div></div><div><span id="fps">0</span></div></div>
+
+        <div class="stat"><div><strong>Model</strong><div class="muted">COCO-SSD (mobile)</div></div><div><small id="modelStatus">loading...</small></div></div>
+
+        <div><strong>Objects (top results)</strong></div>
+        <div class="list" id="objectList"></div>
+
+        <div style="margin-top:8px"><small class="muted">Tip: Allow camera, pick correct facing mode, ensure good lighting. For best results use Chrome or Edge.</small></div>
+      </aside>
+    </div>
+
+    <footer>Built with TensorFlow.js • Model: COCO-SSD • Detects common objects like person, bottle, dog, cat, car, chair, etc.</footer>
+  </div>
+
+  <!-- TensorFlow.js and COCO-SSD -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.2/dist/coco-ssd.min.js"></script>
+
+  <script>
+  (async ()=> {
+    // DOM
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const ctx = overlay.getContext('2d');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const snapBtn = document.getElementById('snapBtn');
+    const cameraSelect = document.getElementById('cameraSelect');
+    const totalCountEl = document.getElementById('totalCount');
+    const objectList = document.getElementById('objectList');
+    const fpsEl = document.getElementById('fps');
+    const modelStatusEl = document.getElementById('modelStatus');
+
+    let stream = null;
+    let model = null;
+    let running = false;
+    let lastTime = performance.now();
+    let frameCount = 0;
+    let fps = 0;
+
+    // Load model
+    modelStatusEl.textContent = 'loading model…';
+    try {
+      model = await cocoSsd.load(); // loads the COCO-SSD model
+      modelStatusEl.textContent = 'ready';
+    } catch (err) {
+      console.error(err);
+      modelStatusEl.textContent = 'failed to load';
+      alert('Model failed to load. Check console.');
+      return;
+    }
+
+    // Start camera
+    startBtn.addEventListener('click', async ()=>{
+      if(running) return;
+      const facingMode = cameraSelect.value || 'environment';
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode }, audio:false });
+      } catch (err) {
+        // fallback: try default
+        try { stream = await navigator.mediaDevices.getUserMedia({ video:true, audio:false }); } catch(e){ alert('Camera access denied or not available'); console.error(e); return; }
+      }
+      video.srcObject = stream;
+      await video.play();
+      // Resize canvas to video size
+      overlay.width = video.videoWidth || video.clientWidth;
+      overlay.height = video.videoHeight || video.clientHeight;
+      running = true;
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      runDetectLoop();
+    });
+
+    stopBtn.addEventListener('click', ()=>{
+      running = false;
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      if(stream){
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      // clear overlay
+      ctx.clearRect(0,0,overlay.width,overlay.height);
+      totalCountEl.textContent = '0';
+      objectList.innerHTML = '';
+    });
+
+    // Snapshot
+    snapBtn.addEventListener('click', ()=>{
+      if(!video.srcObject) return alert('Camera is not running');
+      const snapCanvas = document.createElement('canvas');
+      snapCanvas.width = video.videoWidth; snapCanvas.height = video.videoHeight;
+      const sctx = snapCanvas.getContext('2d');
+      sctx.drawImage(video,0,0,snapCanvas.width,snapCanvas.height);
+      const url = snapCanvas.toDataURL('image/png');
+      const a = document.createElement('a'); a.href = url; a.download = 'snapshot.png'; a.click();
+    });
+
+    // Detection loop
+    async function runDetectLoop() {
+      if(!running) return;
+      if(video.readyState < 2) {
+        requestAnimationFrame(runDetectLoop);
+        return;
+      }
+
+      // resize overlay if video size changed
+      if(overlay.width !== video.videoWidth || overlay.height !== video.videoHeight) {
+        overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+      }
+
+      const t0 = performance.now();
+      // Run detection on current video frame
+      try {
+        // model.detect accepts HTMLVideoElement
+        const predictions = await model.detect(video);
+
+        // draw
+        ctx.clearRect(0,0,overlay.width,overlay.height);
+        ctx.lineWidth = Math.max(2, Math.round(overlay.width/300));
+        ctx.font = `${Math.max(12, Math.round(overlay.width/80))}px sans-serif`;
+
+        // filter low score
+        const threshold = 0.45;
+        const filtered = predictions.filter(p => p.score >= threshold);
+
+        // sort maybe by area or x to keep numbers consistent
+        filtered.sort((a,b) => (a.bbox[1] - b.bbox[1]) || (a.bbox[0]-b.bbox[0]));
+
+        // render boxes and numbering
+        let count = 0;
+        const namesCount = {}; // summary counts per label
+        for(const p of filtered) {
+          count++;
+          const [x,y,w,h] = p.bbox.map(v=>Math.round(v));
+          // box
+          ctx.strokeStyle = 'rgba(34,197,94,0.95)'; ctx.fillStyle = 'rgba(34,197,94,0.06)';
+          ctx.beginPath(); ctx.rect(x,y,w,h); ctx.fill(); ctx.stroke();
+
+          // label background
+          const label = `${p.class} ${(p.score*100).toFixed(0)}%`;
+          const text = `${count}. ${label}`;
+          const padding = 6;
+          ctx.font = `bold ${Math.max(12,Math.round(overlay.width/90))}px sans-serif`;
+          const tw = ctx.measureText(text).width;
+          ctx.fillStyle = 'rgba(2,6,23,0.85)';
+          ctx.fillRect(x, Math.max(0,y-28), tw + padding*2, 24);
+          ctx.fillStyle = 'white';
+          ctx.fillText(text, x + padding, Math.max(0, y-8));
+
+          // draw number at top-left inside box (big)
+          ctx.fillStyle = 'rgba(34,197,94,0.98)';
+          ctx.font = `bold ${Math.max(18,Math.round(overlay.width/45))}px sans-serif`;
+          ctx.fillText(String(count), x + 8, y + Math.min(28, Math.max(18, Math.round(overlay.height/30))));
+
+          // collect
+          namesCount[p.class] = (namesCount[p.class] || 0) + 1;
+        }
+
+        // update sidebar
+        totalCountEl.textContent = String(count);
+        objectList.innerHTML = '';
+        Object.keys(namesCount).sort().forEach(k=>{
+          const div = document.createElement('div'); div.className='item';
+          div.innerHTML = `<div>${k}</div><div><strong>${namesCount[k]}</strong></div>`;
+          objectList.appendChild(div);
+        });
+
+      } catch (err) {
+        console.error('Detection error', err);
+      }
+
+      // FPS calc
+      frameCount++;
+      const t1 = performance.now();
+      if(t1 - lastTime >= 1000) {
+        fps = Math.round((frameCount * 1000) / (t1 - lastTime));
+        fpsEl.textContent = fps;
+        frameCount = 0;
+        lastTime = t1;
+      }
+
+      // small delay to reduce CPU (tune as needed)
+      // use requestAnimationFrame for tight loop, but models are async - we'll loop immediately
+      // adapt next call
+      // run at approx ~5-12 FPS depending on device
+      setTimeout(() => { if(running) runDetectLoop(); }, 120);
+    }
+
+    // stop camera on page unload
+    window.addEventListener('beforeunload', ()=> {
+      if(stream) stream.getTracks().forEach(t=>t.stop());
+    });
+
+  })();
+  </script>
+</body>
+  </html>
